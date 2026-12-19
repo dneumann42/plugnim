@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.1.0"
+version       = "0.1.1"
 author        = "dneumann"
 description   = "A compile time plugin system"
 license       = "MIT"
@@ -10,4 +10,4 @@ bin           = @["plugnim"]
 
 # Dependencies
 
-requires "nim >= 2.4.0"
+requires "nim >= 2.4.3"

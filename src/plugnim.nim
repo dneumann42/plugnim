@@ -440,7 +440,10 @@ macro plugin*(identifier, body: untyped): untyped =
       var emitted = nnkProcDef.newTree()
       for child in item:
         emitted.add copyNimTree(child)
-      emitted.name = newTree(nnkPostfix, ident"*",
+      # Direct index assignment, not the `name=` setter: the setter sees
+      # the copied name child is already a postfix node and replaces only
+      # its [1], nesting the new postfix inside the old one.
+      emitted[0] = newTree(nnkPostfix, ident"*",
         ident symbolName(identifier.strVal, item.name.strVal))
       var hasControlsParam = false
       for (name, _) in pluginParams(item):
