@@ -15,6 +15,7 @@ const
   DynamicPlugins = CacheSeq"plugnim.dynamic"
   WatchedDynamicPlugins = CacheSeq"plugnim.dynamic.watched"
   PluginStates = CacheSeq"plugnim.states"
+  PluginOrders = CacheSeq"plugnim.orders"
   ContextGenerated = CacheSeq"plugnim.contextGenerated"
   PlugnimDir = currentSourcePath().parentDir
   NimCompiler = getCurrentCompilerExe()
@@ -258,30 +259,213 @@ template pluginParams(procDef: NimNode): seq[tuple[name: string, typ: NimNode]] 
         res.add((defs[j].strVal, defs[^2]))
     res
 
-proc extractOrder(procDef: NimNode): int =
-  let pragmas = procDef.pragma
-  if pragmas.kind != nnkPragma:
-    return 0
-  for i in 0 ..< pragmas.len:
-    if pragmas[i].kind == nnkExprColonExpr and pragmas[i][0].eqIdent"order":
-      let text = pragmas[i][1].repr
-      try:
-        result = parseInt(text)
-      except ValueError:
-        error "a plugin function's order must be an integer literal, e.g. {.order: -1.};\n" &
-          "  got: " & text, pragmas[i][1]
-      pragmas.del(i)
-      break
-  if pragmas.len == 0:
-    procDef.pragma = newEmptyNode()
+type
+  PluginOrderEntry = tuple[hook, name: string; value, flags: int]
+
+const
+  pluginOrderStep = 100
+  pluginOrderReservedLow = 1
+  pluginOrderReservedHigh = 2
+
+template pluginOrderEntries(): seq[PluginOrderEntry] =
+  block:
+    var res: seq[PluginOrderEntry]
+    var idx = 0
+    while idx < PluginOrders.len:
+      let entry = PluginOrders[idx]
+      inc idx
+      res.add((entry[0].strVal, entry[1].strVal,
+               int(entry[2].intVal), int(entry[3].intVal)))
+    res
+
+template addPluginOrder(hook, name: string; value, flags: int) =
+  PluginOrders.add nnkPar.newTree(newLit hook, newLit name,
+                                  newLit value, newLit flags)
+
+template lookupPluginOrder(wantedHook, wantedName: string): tuple[found: bool; value: int] =
+  block:
+    var res = (found: false, value: 0)
+    for entry in pluginOrderEntries():
+      if entry.hook == wantedHook and entry.name == wantedName:
+        res = (true, entry.value)
+        break
+    if not res.found and wantedHook.len > 0:
+      for entry in pluginOrderEntries():
+        if entry.hook == "" and entry.name == wantedName:
+          res = (true, entry.value)
+          break
+    res
+
+proc orderTargetName(node: NimNode): string =
+  case node.kind
+  of nnkStrLit, nnkIdent:
+    node.strVal
+  of nnkPostfix:
+    node[1].strVal
+  else:
+    error "order targets must be names or strings, got: " & node.repr, node
+    ""
+
+proc orderIntValue(node: NimNode): int =
+  if node.kind == nnkIntLit:
+    int(node.intVal)
+  elif node.kind == nnkPrefix and node[0].eqIdent"-" and
+      node[1].kind == nnkIntLit:
+    -int(node[1].intVal)
+  else:
+    error "defineOrder value: must be an integer literal, got: " & node.repr, node
+    0
+
+proc orderBoolValue(node: NimNode): bool =
+  if node.eqIdent"true":
+    true
+  elif node.eqIdent"false":
+    false
+  else:
+    error "defineOrder flags must be true or false, got: " & node.repr, node
+    false
+
+proc resolvePluginOrder(entries: seq[PluginOrderEntry]; hook, target: string;
+                        node: NimNode): int =
+  for entry in entries:
+    if entry.hook == hook and entry.name == target:
+      return entry.value
+  for entry in entries:
+    if entry.hook == "" and entry.name == target:
+      return entry.value
+  error "unknown plugin order '" & target & "' for hook '" & hook &
+    "'; define it with defineOrder before use", node
+  0
+
+template extractOrder(procDef: NimNode): int =
+  block:
+    var orderValue = 0
+    let pragmas = procDef.pragma
+    if pragmas.kind == nnkPragma:
+      let hookName = if procDef.name.kind == nnkPostfix:
+                       procDef.name[1].strVal
+                     else:
+                       procDef.name.strVal
+      for i in 0 ..< pragmas.len:
+        if pragmas[i].kind == nnkExprColonExpr and
+            pragmas[i][0].eqIdent"order":
+          let valueNode = pragmas[i][1]
+          if valueNode.kind == nnkIntLit:
+            orderValue = int(valueNode.intVal)
+          elif valueNode.kind == nnkPrefix and valueNode[0].eqIdent"-" and
+              valueNode[1].kind == nnkIntLit:
+            orderValue = -int(valueNode[1].intVal)
+          elif valueNode.kind == nnkIdent:
+            let looked = lookupPluginOrder(hookName, valueNode.strVal)
+            if not looked.found:
+              error "unknown plugin order '" & valueNode.strVal &
+                "'; define it with defineOrder(name, hook: \"" & hookName &
+                "\", after: ...) before use", valueNode
+            orderValue = looked.value
+          else:
+            error "a plugin function's order must be an integer literal or " &
+              "a defineOrder name, e.g. {.order: -1.};\n  got: " &
+              valueNode.repr, valueNode
+          pragmas.del(i)
+          break
+      if pragmas.len == 0:
+        procDef.pragma = newEmptyNode()
+    orderValue
 
 template register(cache: CacheSeq, identifier, procDef: NimNode) =
+  let pluginOrder = extractOrder(procDef)
   cache.add nnkPar.newTree(
     newLit identifier.strVal,
     newLit identifier.lineInfoObj.filename,
-    newLit extractOrder(procDef),
+    newLit pluginOrder,
     procDef,
   )
+
+macro defineOrder*(args: varargs[untyped]): untyped =
+  let name = args[0]
+  var hook = ""
+  var afterName = ""
+  var beforeName = ""
+  var afterNode = newEmptyNode()
+  var beforeNode = newEmptyNode()
+  var hasValue = false
+  var explicitValue = 0
+  var flags = 0
+  for ci in 1 ..< args.len:
+    let c = args[ci]
+    if c.kind != nnkExprColonExpr:
+      error "defineOrder constraints are key: value pairs, e.g. after: guiLoad", c
+    let key = c[0].strVal
+    let target = c[1]
+    case key
+    of "hook":
+      hook = orderTargetName(target)
+    of "after":
+      afterName = orderTargetName(target)
+      afterNode = target
+    of "before":
+      beforeName = orderTargetName(target)
+      beforeNode = target
+    of "value":
+      hasValue = true
+      explicitValue = orderIntValue(target)
+    of "reservedLow":
+      if orderBoolValue(target):
+        flags = flags or pluginOrderReservedLow
+    of "reservedHigh":
+      if orderBoolValue(target):
+        flags = flags or pluginOrderReservedHigh
+    else:
+      error "unknown defineOrder constraint '" & key &
+        "'; expected hook/after/before/value/reservedLow/reservedHigh", c[0]
+  let bareName = if name.kind == nnkPostfix: name[1].strVal else: name.strVal
+  let entries = pluginOrderEntries()
+  var candidate = 0
+  if hasValue:
+    candidate = explicitValue
+  elif afterName.len > 0 and beforeName.len > 0:
+    let lo = resolvePluginOrder(entries, hook, afterName, afterNode)
+    let hi = resolvePluginOrder(entries, hook, beforeName, beforeNode)
+    candidate = (lo + hi) div 2
+    if candidate <= lo or candidate >= hi:
+      error "defineOrder " & bareName & ": no integer order between '" &
+        afterName & "' (" & $lo & ") and '" & beforeName & "' (" & $hi & ")", name
+  elif afterName.len > 0:
+    candidate = resolvePluginOrder(entries, hook, afterName, afterNode) +
+      pluginOrderStep
+  elif beforeName.len > 0:
+    candidate = resolvePluginOrder(entries, hook, beforeName, beforeNode) -
+      pluginOrderStep
+  else:
+    error "defineOrder " & bareName &
+      " needs an after:, before:, or value: constraint", name
+  for entry in entries:
+    if entry.hook != hook:
+      continue
+    if entry.name == bareName:
+      error "duplicate plugin order '" & bareName & "' for hook '" & hook & "'", name
+    if entry.value == candidate:
+      error "defineOrder " & bareName & ": order " & $candidate &
+        " is already taken by '" & entry.name & "' in hook '" & hook &
+        "'; insert it with after:/before: between existing orders", name
+    if (entry.flags and pluginOrderReservedLow) != 0 and
+        candidate <= entry.value:
+      error "defineOrder " & bareName & ": order " & $candidate &
+        " would run at or before reserved setup anchor '" & entry.name &
+        "' (" & $entry.value & ") in hook '" & hook & "'", name
+    if (entry.flags and pluginOrderReservedHigh) != 0 and
+        candidate >= entry.value:
+      error "defineOrder " & bareName & ": order " & $candidate &
+        " would run at or after reserved late anchor '" & entry.name &
+        "' (" & $entry.value & ") in hook '" & hook & "'", name
+  addPluginOrder(hook, bareName, candidate, flags)
+  let outName = nnkPostfix.newTree(ident"*", ident(bareName))
+  let valueNode = if candidate < 0:
+                    nnkPrefix.newTree(ident"-", newLit(-candidate))
+                  else:
+                    newLit(candidate)
+  result = quote do:
+    const `outName` = `valueNode`
 
 template registerState(pluginId, name: string) =
   PluginStates.add nnkPar.newTree(newLit pluginId, newLit name)
