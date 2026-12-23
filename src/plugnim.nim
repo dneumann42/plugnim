@@ -1251,53 +1251,21 @@ macro generatePluginFunctionCalls*(functionName: untyped): untyped =
         continue
       let states = pluginStateNames(p.pluginId)
       var call = newCall(ident symbolName(p.pluginId, p.functionName))
-      var used: seq[string]
       for (name, _) in pluginParams(p.def):
         if name == pluginControlsField:
           usesControls = true
           call.add ident"plugnimPluginControls"
+        elif name in states:
+          # Pass the state var itself: a var parameter binds its
+          # storage directly (zero copies, mutations visible to the
+          # next plugin in order); a by-value parameter copies once
+          # at the call, per language semantics. No copy-local /
+          # write-back protocol: that copied every state var in,
+          # left state stale during the call, and copied back out.
+          call.add ident stateVarName(p.pluginId, name)
         else:
           call.add ident(name)
-        if name in states and name notin used:
-          used.add name
-      if used.len == 0:
-        calls.add (p.order, call)
-      else:
-        var body = newStmtList()
-        var fallbackCall = newCall(ident symbolName(p.pluginId, p.functionName))
-        var copyable = newLit true
-        for (name, _) in pluginParams(p.def):
-          if name == pluginControlsField:
-            usesControls = true
-            fallbackCall.add ident"plugnimPluginControls"
-          elif name in states:
-            let stateVar = ident stateVarName(p.pluginId, name)
-            fallbackCall.add stateVar
-            copyable = infix(
-              copyable,
-              "and",
-              newCall(ident"compiles", newCall(ident"`=copy`", stateVar, stateVar)),
-            )
-          else:
-            fallbackCall.add ident name
-        for name in used:
-          let local = ident name
-          let stateVar = ident stateVarName(p.pluginId, name)
-          body.add quote do:
-            var `local` = `stateVar`
-        body.add call
-        for name in used:
-          let local = ident name
-          let stateVar = ident stateVarName(p.pluginId, name)
-          body.add quote do:
-            `stateVar` = `local`
-        let copyBlock = nnkBlockStmt.newTree(newEmptyNode(), body)
-        calls.add (p.order, quote do:
-          when `copyable`:
-            `copyBlock`
-          else:
-            `fallbackCall`
-        )
+      calls.add (p.order, call)
 
     for p in plugins(DynamicPlugins):
       if p.functionName != wanted:
