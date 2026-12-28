@@ -6,3 +6,6 @@ nimbledeps
 /nim.cfg
 /deps.dot
 libplugnim*
+/plugnim
+nimcache/
+nimcache-*/
